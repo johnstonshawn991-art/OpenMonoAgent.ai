@@ -38,6 +38,8 @@ dotnet_activate_best || true
 # calls this adapter; nothing assigns llm.api_key or LLAMA_API_KEY directly.
 # shellcheck source=scripts/lib/inference-settings.sh
 source "$REPO_DIR/scripts/lib/inference-settings.sh"
+# shellcheck source=scripts/lib/tunnel.sh
+source "$REPO_DIR/scripts/lib/tunnel.sh"
 
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
@@ -2465,200 +2467,39 @@ cmd_config() {
 
 # ── Tunnel (frpc) subcommands — run on the inference box ──────────────────────
 
-tunnel_require_systemd() {
-    if ! command -v systemctl &>/dev/null; then
-        err "systemctl not available — tunnel commands are Linux/systemd only."
-        exit 1
-    fi
-}
-
 cmd_tunnel() {
     local sub="${1:-help}"
     shift || true
     case "$sub" in
         setup)
-            bash "$REPO_DIR/scripts/setup-tunnel-inference.sh" "$@"
+            om_tunnel_setup "$@"
             ;;
-        start)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                macos_tunnel_cmd_start
-            else
-                tunnel_require_systemd
-                info "Starting frpc tunnel..."
-                sudo systemctl start frpc
-                sleep 1
-                if systemctl is-active --quiet frpc; then
-                    ok "frpc is active"
-                else
-                    err "frpc failed to start. Check: openmono tunnel logs"
-                    exit 1
-                fi
-            fi
-            ;;
-        stop)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                macos_tunnel_cmd_stop
-            else
-                tunnel_require_systemd
-                info "Stopping frpc tunnel..."
-                sudo systemctl stop frpc
-                ok "Stopped"
-            fi
-            ;;
-        restart)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                macos_tunnel_cmd_restart
-            else
-                tunnel_require_systemd
-                info "Restarting frpc tunnel..."
-                sudo systemctl restart frpc
-                sleep 1
-                if systemctl is-active --quiet frpc; then
-                    ok "frpc is active"
-                else
-                    err "frpc failed to restart. Check: openmono tunnel logs"
-                    exit 1
-                fi
-            fi
+        start|stop|restart)
+            om_tunnel_lifecycle "$sub"
             ;;
         status)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                macos_tunnel_cmd_status
-            else
-                echo ""
-                echo -e "${BLUE}── frpc (tunnel) service ────────────────────────────${NC}"
-                if command -v systemctl &>/dev/null \
-                    && systemctl list-unit-files 2>/dev/null | grep -q '^frpc\.service'; then
-                    if systemctl is-active --quiet frpc; then
-                        ok "frpc.service → active"
-                    else
-                        warn "frpc.service → inactive"
-                    fi
-                    systemctl --no-pager -n 3 status frpc 2>/dev/null | sed -n '1,5p' || true
-                else
-                    warn "frpc.service not installed. Run: openmono tunnel setup"
-                fi
-
-                echo ""
-                echo -e "${BLUE}── Configured target ────────────────────────────────${NC}"
-                if [[ -f /etc/frp/frpc.toml ]]; then
-                    local server_addr remote_port
-                    server_addr="$(awk -F'"' '/^serverAddr/{print $2; exit}' /etc/frp/frpc.toml 2>/dev/null)"
-                    remote_port="$(awk -F'= *' '/^remotePort/{print $2; exit}' /etc/frp/frpc.toml 2>/dev/null | tr -d ' ')"
-                    [[ -n "$server_addr" ]] && info "serverAddr = $server_addr"
-                    [[ -n "$remote_port" ]] && info "remotePort = $remote_port"
-                    if [[ -n "$server_addr" && -n "$remote_port" ]]; then
-                        info "Public endpoint: http://$server_addr:$remote_port"
-                    fi
-                else
-                    warn "/etc/frp/frpc.toml not found"
-                fi
-                echo ""
-            fi
+            om_tunnel_status
             ;;
         logs)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                macos_tunnel_cmd_logs
-            else
-                tunnel_require_systemd
-                sudo journalctl -u frpc -f
-            fi
+            om_tunnel_logs
             ;;
         rotate-key)
-            if [[ "$NATIVE_INFERENCE" == "true" ]]; then
-                native_cmd_tunnel_rotate_key
-            else
-                local env_file="$REPO_DIR/docker/.env"
-                local relay_cache="$HOME/.openmono/relay.json"
-
-                if [[ ! -f "$env_file" ]]; then
-                    err "docker/.env not found. Run 'openmono tunnel setup' first."
-                    return 1
-                fi
-
-                local new_key
-                new_key="$(om_generate_api_key)"
-                if [[ -z "$new_key" ]]; then
-                    err "could not generate an inference API key"
-                    return 1
-                fi
-                om_persist_api_key "$new_key" || { err "could not persist inference API key"; return 1; }
-                om_materialize_api_key "$new_key" || { err "could not write the applied inference API key"; return 1; }
-                _apply_inference_settings
-                ok "inference API key rotated (settings.json + docker/.env)"
-                if [[ "$(_inference_backend)" == "strata" ]]; then
-                    # Strata enforces its own --api-key; Caddy forwards the
-                    # client's Authorization header upstream, so the running
-                    # server must be restarted with the rotated key too.
-                    if [[ -f "$HOME/.openmono/strata.env" ]]; then
-                        info "Restarting Strata with the rotated API key..."
-                        bash "$REPO_DIR/scripts/strata.sh" stop || true
-                        bash "$REPO_DIR/scripts/strata.sh" start || \
-                            warn "Strata restart failed — run: openmono restart"
-                    fi
-                    # Restart Caddy when present so it picks up the new env.
-                    if (cd "$REPO_DIR/docker" && _compose ps --services 2>/dev/null | grep -q '^caddy$'); then
-                        info "Restarting Caddy gateway with new API key..."
-                        (cd "$REPO_DIR/docker" && _compose up -d caddy) || \
-                            warn "Restart failed — run manually: openmono restart"
-                        ok "Gateway restarted"
-                    else
-                        warn "Gateway is not running — start it with: openmono setup gateway"
-                    fi
-                elif command -v docker &>/dev/null && docker compose version &>/dev/null 2>&1; then
-                    if (cd "$REPO_DIR/docker" && docker compose ps --services 2>/dev/null | grep -q '^llama-server$'); then
-                        info "Recreating llama-server with new API key..."
-                        (cd "$REPO_DIR/docker" && docker compose up -d --force-recreate llama-server) || \
-                            warn "Restart failed — run manually: openmono restart"
-                        ok "llama-server recreated"
-                    else
-                        warn "llama-server is not running — start it with: openmono start"
-                    fi
-                else
-                    warn "docker compose not found — restart llama-server manually to enforce the new key"
-                fi
-                local endpoint=""
-                if [[ -f "$relay_cache" ]]; then
-                    local frps_addr remote_port
-                    frps_addr="$(jq -r '.frpsAddress // empty' "$relay_cache" 2>/dev/null)"
-                    remote_port="$(jq -r '.remotePort // empty' "$relay_cache" 2>/dev/null)"
-                    [[ -n "$frps_addr" && -n "$remote_port" ]] && \
-                        endpoint="http://$frps_addr:$remote_port"
-                fi
-
-                echo ""
-                printf "${BLUE}%s${NC}\n" "$(printf '─%.0s' $(seq 1 60))"
-                printf "${BLUE}${BOLD}  API Key Rotated${NC}\n"
-                printf "${BLUE}%s${NC}\n" "$(printf '─%.0s' $(seq 1 60))"
-                echo ""
-                echo "  Run the following on REMOTE agent boxes to apply the new key:"
-                echo ""
-                [[ -n "$endpoint" ]] && \
-                    printf "    ${BOLD}openmono config set llm.endpoint  %s${NC}\n" "$endpoint"
-                printf "    ${BOLD}openmono config set llm.api_key   %s${NC}\n" "$new_key"
-                [[ -f "$HOME/.openmono/settings.json" ]] && \
-                    echo "  (this machine's settings.json was updated automatically; the lines above are for other agent boxes)"
-                echo ""
-            fi
+            # One path for Metal and for the Docker/frp box.
+            om_tunnel_rotate
             ;;
         help|--help|-h|"")
             echo "Usage: openmono tunnel <subcommand>"
             echo ""
-            echo "Run on the inference box. Manages the frpc tunnel that dials your"
-            echo "OpenMono.ai relay server. On Linux, the tunnel runs as a systemd service;"
-            echo "on macOS, it runs as a Homebrew service."
+            echo "Run on the inference box. frp (Linux systemd or macOS Homebrew)"
+            echo "and Tailscale sit behind one module: setup, lifecycle, status,"
+            echo "rotate, resolve."
             echo ""
-            echo "  setup       Install and configure frpc; prompts for relay credentials"
-            echo "              (frpsAddress, relayToken, remotePort, proxyPrefix)."
-            echo "              Preserves existing LLAMA_API_KEY."
-            echo "  rotate-key  Generate a new LLAMA_API_KEY and restart llama-server."
-            echo "              Use when credentials are compromised. Prints the config"
-            echo "              set commands for the agent box."
-            echo "  start       Start the frpc tunnel"
-            echo "  stop        Stop the frpc tunnel"
-            echo "  restart     Restart the frpc tunnel"
-            echo "  status      Show tunnel state + configured target"
-            echo "  logs        Tail tunnel logs"
+            echo "  setup              Install frpc and prompt for relay credentials"
+            echo "  setup --tailscale  Record a Tailscale endpoint (no frp relay)"
+            echo "  rotate-key         Rotate the inference API key and restart the backend"
+            echo "  start|stop|restart Lifecycle for the frp client (Tailscale is its own daemon)"
+            echo "  status             Adapter plus the resolved public endpoint"
+            echo "  logs               Tail the tunnel log for the active adapter"
             echo ""
             ;;
         *)
