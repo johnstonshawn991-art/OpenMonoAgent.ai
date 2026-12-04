@@ -18,6 +18,8 @@ export OPENMONO_DOCKER_ENV="$ENV_FILE"
 export OPENMONO_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
 # shellcheck source=lib/inference-settings.sh
 source "$SCRIPT_DIR/lib/inference-settings.sh"
+# shellcheck source=lib/tunnel.sh
+source "$SCRIPT_DIR/lib/tunnel.sh"
 RELAY_CACHE="$HOME/.openmono/relay.json"
 API_BASE="https://app.openmonoagent.ai"
 RELAY_PUBLIC_HOST="relay.openmonoagent.ai"
@@ -134,11 +136,11 @@ if [[ -f "$RELAY_CACHE" ]]; then
 ${GREEN}Inference box connection details${NC}
 
   LLAMA API Key:  $LLAMA_API_KEY
-  Base URL:       http://$RELAY_PUBLIC_HOST:$REMOTE_PORT
+  Base URL:       $(om_tunnel_resolve_frp || echo "http://$RELAY_PUBLIC_HOST:$REMOTE_PORT")
 
 ${BLUE}ON THE AGENT BOX, run:${NC}
 
-  openmono config set llm.endpoint  http://$RELAY_PUBLIC_HOST:$REMOTE_PORT
+  openmono config set llm.endpoint  $(om_tunnel_resolve_frp || echo "http://$RELAY_PUBLIC_HOST:$REMOTE_PORT")
   openmono config set llm.api_key   $LLAMA_API_KEY
 
 Then:  openmono agent
@@ -520,11 +522,11 @@ cat <<EOF
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ${GREEN}✓ frp tunnel connected to $FRPS_ADDRESS:$FRPS_PORT${NC}
 ${GREEN}✓ LLAMA_API_KEY stored in docker/.env${NC}
-${GREEN}✓ Public endpoint: http://$RELAY_PUBLIC_HOST:$REMOTE_PORT${NC}
+${GREEN}✓ Public endpoint: $(om_tunnel_resolve_frp || echo "http://$RELAY_PUBLIC_HOST:$REMOTE_PORT")${NC}
 
 ${BLUE}ON THE AGENT BOX, run:${NC}
 
-  openmono config set llm.endpoint  http://$RELAY_PUBLIC_HOST:$REMOTE_PORT
+  openmono config set llm.endpoint  $(om_tunnel_resolve_frp || echo "http://$RELAY_PUBLIC_HOST:$REMOTE_PORT")
   openmono config set llm.api_key   $LLAMA_API_KEY
 EOF
 if [[ "${INFERENCE_BACKEND:-}" == "strata" ]]; then

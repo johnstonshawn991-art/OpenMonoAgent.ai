@@ -78,23 +78,14 @@ macos_tunnel_cmd_status() {
 
     echo ""
     echo -e "${BLUE}── Configured target ────────────────────────────────${NC}"
-    # Check both config locations
-    local cfg="$FRP_CONFIG_FILE"
-    local brew_cfg
-    brew_cfg="$(brew --prefix 2>/dev/null)/etc/frp/frpc.toml"
-    [[ ! -f "$cfg" && -f "$brew_cfg" ]] && cfg="$brew_cfg"
-
-    if [[ -f "$cfg" ]]; then
-        local server_addr remote_port
-        server_addr="$(awk -F'"' '/^serverAddr/{print $2; exit}' "$cfg" 2>/dev/null)"
-        remote_port="$(awk -F'= *' '/^remotePort/{print $2; exit}' "$cfg" 2>/dev/null | tr -d ' ')"
-        [[ -n "$server_addr" ]] && info "serverAddr = $server_addr"
-        [[ -n "$remote_port" ]] && info "remotePort = $remote_port"
-        if [[ -n "$server_addr" && -n "$remote_port" ]]; then
-            info "Public endpoint: http://$server_addr:$remote_port"
-        fi
+    local endpoint=""
+    if declare -F om_tunnel_resolve >/dev/null 2>&1; then
+        endpoint="$(om_tunnel_resolve || true)"
+    fi
+    if [[ -n "$endpoint" ]]; then
+        info "Public endpoint: $endpoint"
     else
-        warn "$cfg not found"
+        warn "No tunnel endpoint yet. Run: openmono tunnel setup"
     fi
     echo ""
 }
