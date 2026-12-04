@@ -34,6 +34,11 @@ OPENMONO_VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || e
 source "$REPO_DIR/scripts/lib/dotnet.sh"
 dotnet_activate_best || true
 
+# Desired state for the inference key, port, and slots. Every writer below
+# calls this adapter; nothing assigns llm.api_key or LLAMA_API_KEY directly.
+# shellcheck source=scripts/lib/inference-settings.sh
+source "$REPO_DIR/scripts/lib/inference-settings.sh"
+
 # On macOS Apple Silicon, llama-server runs natively via Homebrew (Metal GPU).
 # It is never started/stopped via Docker on this platform.
 _OPENMONO_OS=$(uname -s)
@@ -162,10 +167,9 @@ _env_set() {
 # not run yet — the setup flow writes the key itself).
 _sync_api_key_to_settings() {
     local key="$1"
-    local settings="$HOME/.openmono/settings.json"
-    [[ -n "$key" && -f "$settings" ]] || return 0
-    command -v jq &>/dev/null || return 0
-    cmd_config set llm.api_key "$key" >/dev/null 2>&1 || true
+    [[ -n "$key" ]] || return 0
+    # One write: llm.api_key and inference.api_key stay the same value.
+    om_persist_api_key "$key" >/dev/null 2>&1 || true
 }
 
 # ── Settings -> applied inference state ──────────────────────────────────────
@@ -276,14 +280,19 @@ _strata_port() { _inference_port; }
 # if absent. Sets _LLAMA_KEY_GENERATED so callers can restart the inference
 # backend to apply it.
 _ensure_llama_key() {
-    local key; key="$(_env_get LLAMA_API_KEY)"
+    local key
+    key="$(om_canonical_api_key)"
     if [[ -z "$key" ]]; then
-        key="$(openssl rand -hex 24)"
-        _env_set LLAMA_API_KEY "$key"
-        _sync_api_key_to_settings "$key"
+        key="$(om_generate_api_key)"
+        if [[ -z "$key" ]]; then
+            err "could not generate an inference API key"
+            return 1
+        fi
         _LLAMA_KEY_GENERATED=1
-        info "Generated LLAMA_API_KEY (shared gateway bearer)" >&2
+        info "Generated inference API key (shared gateway bearer)" >&2
     fi
+    om_persist_api_key "$key" >/dev/null 2>&1 || true
+    om_materialize_api_key "$key" >/dev/null 2>&1 || true
     printf '%s' "$key"
 }
 
@@ -376,8 +385,8 @@ _sync_agent_web_config() {
     else
         cmd_config set web.scrape false >/dev/null
     fi
-    local key; key="$(_env_get LLAMA_API_KEY)"
-    [[ -n "$key" ]] && cmd_config set llm.api_key "$key" >/dev/null
+    local key; key="$(om_canonical_api_key)"
+    [[ -n "$key" ]] && om_persist_api_key "$key" >/dev/null 2>&1 || true
 }
 
 # If an frpc tunnel already exists, re-point it at the gateway so the single
@@ -2351,6 +2360,31 @@ cmd_config() {
                 return 1
             fi
             local path="$2" value="$3"
+            case "$path" in
+                llm.api_key|inference.api_key)
+                    om_persist_api_key "$value" || { err "could not persist inference API key"; return 1; }
+                    ok "inference API key updated (llm.api_key and inference.api_key)"
+                    return 0
+                    ;;
+                inference.port)
+                    if ! [[ "$value" =~ ^[0-9]+$ ]] || (( value < 1 || value > 65535 )); then
+                        err "inference.port must be a port number (1-65535, got: $value)"
+                        return 1
+                    fi
+                    om_persist_inference_port "$value"
+                    ok "inference.port = $value"
+                    return 0
+                    ;;
+                inference.parallel_slots)
+                    if ! [[ "$value" =~ ^[0-9]+$ ]] || (( value < 1 )); then
+                        err "inference.parallel_slots must be a whole number >= 1 (got: $value)"
+                        return 1
+                    fi
+                    om_persist_parallel_slots "$value"
+                    ok "inference.parallel_slots = $value"
+                    return 0
+                    ;;
+            esac
             local target file
             if target="$(_openmono_host_key_to_jq "$path")"; then
                 file="$bridgecfg"
@@ -2543,17 +2577,15 @@ cmd_tunnel() {
                 fi
 
                 local new_key
-                new_key="$(openssl rand -hex 24)"
-
-                local tmp
-                tmp="$(mktemp)"
-                grep -v '^LLAMA_API_KEY=' "$env_file" > "$tmp" || true
-                echo "LLAMA_API_KEY=$new_key" >> "$tmp"
-                mv "$tmp" "$env_file"
-                chmod 0600 "$env_file"
-                _sync_api_key_to_settings "$new_key"
+                new_key="$(om_generate_api_key)"
+                if [[ -z "$new_key" ]]; then
+                    err "could not generate an inference API key"
+                    return 1
+                fi
+                om_persist_api_key "$new_key" || { err "could not persist inference API key"; return 1; }
+                om_materialize_api_key "$new_key" || { err "could not write the applied inference API key"; return 1; }
                 _apply_inference_settings
-                ok "LLAMA_API_KEY rotated in docker/.env (docker/.env + settings.json)"
+                ok "inference API key rotated (settings.json + docker/.env)"
                 if [[ "$(_inference_backend)" == "strata" ]]; then
                     # Strata enforces its own --api-key; Caddy forwards the
                     # client's Authorization header upstream, so the running

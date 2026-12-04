@@ -33,11 +33,17 @@ native_load_config() {
     fi
 }
 
-# The shared bearer key, from docker/.env (single source of truth).
+# The applied bearer key (docker/.env LLAMA_API_KEY). Desired state lives in
+# settings.json and is written only by scripts/lib/inference-settings.sh.
 native_inference_key() {
-    local docker_env="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/docker/.env"
-    [[ -f "$docker_env" ]] || return 0
-    grep '^LLAMA_API_KEY=' "$docker_env" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true
+    local root="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+    if ! declare -F om_applied_api_key >/dev/null 2>&1; then
+        # shellcheck source=../lib/inference-settings.sh
+        source "$root/scripts/lib/inference-settings.sh"
+    fi
+    export OPENMONO_DOCKER_ENV="${OPENMONO_DOCKER_ENV:-$root/docker/.env}"
+    export OPENMONO_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+    om_applied_api_key
 }
 
 # curl the local llama-server with that key. llama.cpp serves /health without
@@ -88,7 +94,8 @@ native_start_llama() {
     local cpu_threads
     cpu_threads=$(sysctl -n hw.physicalcpu 2>/dev/null || echo 4)
 
-    # Read API key from docker/.env (single source of truth)
+    # Applied key. openmono start materializes settings through the adapter
+    # before this runs, so docker/.env matches llm.api_key and inference.api_key.
     local api_key
     api_key="$(native_inference_key)"
 
@@ -290,39 +297,23 @@ native_cmd_tunnel_rotate_key() {
     native_load_config || return 1
     local port="${LLAMA_NATIVE_PORT:-7474}"
 
-    # Generate new API key
+    local root="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+    if ! declare -F om_persist_api_key >/dev/null 2>&1; then
+        # shellcheck source=../lib/inference-settings.sh
+        source "$root/scripts/lib/inference-settings.sh"
+    fi
+    export OPENMONO_DOCKER_ENV="${OPENMONO_DOCKER_ENV:-$root/docker/.env}"
+    export OPENMONO_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+
     local new_key
-    new_key="$(openssl rand -hex 24)"
-
-    # Update docker/.env with new API key (single source of truth)
-    local docker_env="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/docker/.env"
-    if [[ ! -f "$docker_env" ]]; then
-        mkdir -p "$(dirname "$docker_env")"
-        touch "$docker_env"
+    new_key="$(om_generate_api_key)"
+    if [[ -z "$new_key" ]]; then
+        err "could not generate an inference API key"
+        return 1
     fi
-    local tmp
-    tmp="$(mktemp)"
-    grep -v '^LLAMA_API_KEY=' "$docker_env" > "$tmp" 2>/dev/null || true
-    echo "LLAMA_API_KEY=$new_key" >> "$tmp"
-    mv "$tmp" "$docker_env"
-    chmod 0600 "$docker_env"
-    ok "LLAMA_API_KEY rotated in docker/.env"
-
-    # Mirror the key into settings.json so this machine's agent never dials
-    # with a stale key after a rotation (native llama-server starts from
-    # docker/.env; the agent reads llm.api_key from settings.json).
-    local settings="$HOME/.openmono/settings.json"
-    if [[ -f "$settings" ]] && command -v jq &>/dev/null; then
-        local stmp
-        stmp="$(mktemp)"
-        if jq --arg k "$new_key" '.llm = (.llm // {}) | .llm.api_key = $k' "$settings" > "$stmp" 2>/dev/null; then
-            mv "$stmp" "$settings"
-            ok "llm.api_key updated in settings.json"
-        else
-            rm -f "$stmp"
-            warn "Could not update settings.json — run: openmono config set llm.api_key $new_key"
-        fi
-    fi
+    om_persist_api_key "$new_key" || { err "could not persist inference API key"; return 1; }
+    om_materialize_api_key "$new_key" || { err "could not write the applied inference API key"; return 1; }
+    ok "inference API key rotated (settings.json + docker/.env)"
 
     # Stop and restart llama-server with new key
     local pid proc_name
