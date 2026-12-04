@@ -552,18 +552,16 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     INFERENCE_PORT="${INFERENCE_PORT:-7474}"
     export INFERENCE_PORT
 
-    # Generate a new API key for this install (stored in docker/.env — single source of truth)
-    LLAMA_API_KEY="$(openssl rand -hex 24)"
+    # The inference-settings adapter is the only writer for the bearer key.
+    # It stores one value in llm.api_key and inference.api_key, then materializes
+    # docker/.env. The model block below is written first; the key is applied
+    # after, because that block replaces the inference object.
     ENV_FILE="$INSTALL_DIR/docker/.env"
     mkdir -p "$(dirname "$ENV_FILE")"
-    if [ ! -f "$ENV_FILE" ]; then
-        touch "$ENV_FILE"
+    LLAMA_API_KEY="$(om_generate_api_key)"
+    if [ -z "$LLAMA_API_KEY" ]; then
+        die "could not generate an inference API key"
     fi
-    # Remove existing LLAMA_API_KEY if present, then add the new one
-    grep -v '^LLAMA_API_KEY=' "$ENV_FILE" > /tmp/env.tmp 2>/dev/null || true
-    echo "LLAMA_API_KEY=$LLAMA_API_KEY" >> /tmp/env.tmp
-    mv /tmp/env.tmp "$ENV_FILE"
-    chmod 0600 "$ENV_FILE"
 
     if [ "$(mc_parallel_slots_default)" = "ask" ]; then
         om_choose_parallel_slots 1
@@ -592,7 +590,6 @@ path, port, model_name, model_alias, ctx_size, install_dir, api_key, mmproj_path
 with open(path) as f:
     cfg = json.load(f)
 cfg.setdefault("llm", {})["endpoint"] = f"http://127.0.0.1:{port}"
-cfg.setdefault("llm", {})["api_key"] = api_key
 cfg["inference"] = {
     "mode": "native-metal",
     "model_name": model_name,
@@ -607,6 +604,12 @@ cfg["inference"] = {
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
 PYEOF
+    export OPENMONO_SETTINGS_FILE="$SETTINGS_FILE"
+    export OPENMONO_DOCKER_ENV="$ENV_FILE"
+    om_persist_api_key "$LLAMA_API_KEY" || die "could not persist inference API key"
+    om_materialize_api_key "$LLAMA_API_KEY" || die "could not write the applied inference API key"
+    om_persist_inference_port "${INFERENCE_PORT:-7474}"
+    om_persist_parallel_slots "$PARALLEL_SLOTS"
     ok "Inference config written to: $SETTINGS_FILE"
     detail "  model     : $MODEL_NAME"
     detail "  binary    : ${PRISM_BINARY:-$(command -v llama-server)}"

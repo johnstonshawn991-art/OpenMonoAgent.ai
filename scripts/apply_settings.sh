@@ -10,7 +10,12 @@ set -euo pipefail
 #   inference.port           -> INFERENCE_PORT (docker/.env, strata.env), Caddy
 #   inference.parallel_slots -> INFERENCE_PARALLEL, Strata config
 #   llm.api_key              -> LLAMA_API_KEY, Strata config api_key
-#                               (generated when missing; never rotated)
+#                               (same value as inference.api_key; generated when
+#                               missing; never rotated)
+#
+# Key, port, and slots go through scripts/lib/inference-settings.sh. This
+# script does not write those three on its own. It still materializes context,
+# vision, the local endpoint, and the Caddy upstream.
 #   inference.ctx_size       -> CTX_SIZE (llama/native), Strata --max-context
 #   inference.vision_enabled -> OPENMONO_VISION_ENABLED
 #   llm.endpoint             -> local endpoint (remote/relay endpoints untouched)
@@ -30,6 +35,11 @@ SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
 STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
 DOCKER_ENV="${OPENMONO_DOCKER_ENV:-$REPO_DIR/docker/.env}"
 STRATA_ENV="$STATE_DIR/strata.env"
+export OPENMONO_SETTINGS_FILE="$SETTINGS_FILE"
+export OPENMONO_DOCKER_ENV="$DOCKER_ENV"
+export OPENMONO_STATE_DIR="$STATE_DIR"
+# shellcheck source=lib/inference-settings.sh
+source "$SCRIPT_DIR/lib/inference-settings.sh"
 DEFAULT_PORT=7474
 DEFAULT_PARALLEL=1
 
@@ -119,26 +129,7 @@ _is_native() {
     [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]
 }
 
-_backend() {
-    if [[ -n "${OPENMONO_FORCE_BACKEND:-}" ]]; then
-        printf '%s' "$OPENMONO_FORCE_BACKEND"
-        return
-    fi
-    if _is_native; then
-        printf 'native-metal'
-        return
-    fi
-    local b
-    b="$(_env_get INFERENCE_BACKEND "$DOCKER_ENV")"
-    case "$b" in
-        strata|llama) printf '%s' "$b"; return ;;
-    esac
-    if [[ -f "$STRATA_ENV" ]]; then
-        printf 'strata'
-    else
-        printf 'llama'
-    fi
-}
+_backend() { om_inference_backend; }
 
 # Agent-only boxes mount settings.json too; never invent a local inference
 # endpoint or rewrite docker/.env on those.
@@ -161,108 +152,9 @@ _is_inference_box() {
     return 1
 }
 
-_applied_port() {
-    local p=""
-    # INFERENCE_PORT is the applied key. The backend-specific names are read
-    # only to migrate installs made before the unification.
-    p="$(_env_get INFERENCE_PORT "$DOCKER_ENV")"
-    if [[ -z "$p" ]]; then
-        case "$(_backend)" in
-            strata)
-                p="$(_env_get INFERENCE_PORT "$STRATA_ENV")"
-                [[ -n "$p" ]] || p="$(_env_get STRATA_PORT "$STRATA_ENV")"
-                [[ -n "$p" ]] || p="$(_env_get STRATA_PORT "$DOCKER_ENV")"
-                ;;
-            native-metal)
-                p="$(_settings_get '.inference.port')"
-                [[ -n "$p" ]] || p="$(_env_get LLAMA_PORT "$DOCKER_ENV")"
-                ;;
-            *)
-                p="$(_env_get LLAMA_PORT "$DOCKER_ENV")"
-                ;;
-        esac
-    fi
-    printf '%s' "${p:-$DEFAULT_PORT}"
-}
-
-_applied_parallel() {
-    local p=""
-    case "$(_backend)" in
-        strata)
-            p="$(_env_get INFERENCE_PARALLEL "$DOCKER_ENV")"
-            [[ -n "$p" ]] || p="$(_env_get INFERENCE_PARALLEL "$STRATA_ENV")"
-            [[ -n "$p" ]] || p="$(_env_get STRATA_PARALLEL "$STRATA_ENV")"
-            [[ -n "$p" ]] || p="$(_env_get STRATA_PARALLEL "$DOCKER_ENV")"
-            ;;
-        native-metal)
-            p="$(_settings_get '.inference.parallel_slots')"
-            ;;
-        *)
-            p="$(_env_get INFERENCE_PARALLEL "$DOCKER_ENV")"
-            [[ -n "$p" ]] || p="$(_env_get LLAMA_PARALLEL "$DOCKER_ENV")"
-            ;;
-    esac
-    printf '%s' "${p:-$DEFAULT_PARALLEL}"
-}
-
-_desired_port() {
-    local p
-    p="$(_settings_get '.inference.port')"
-    if [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )); then
-        printf '%s' "$p"
-        return
-    fi
-    p="$(_applied_port)"
-    # One-time migration from the old Strata default; custom ports survive.
-    if [[ "$p" == "8080" ]]; then
-        p="$DEFAULT_PORT"
-    fi
-    printf '%s' "${p:-$DEFAULT_PORT}"
-}
-
-_desired_parallel() {
-    local n
-    n="$(_settings_get '.inference.parallel_slots')"
-    if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 )); then
-        printf '%s' "$n"
-        return
-    fi
-    n="$(_applied_parallel)"
-    printf '%s' "${n:-$DEFAULT_PARALLEL}"
-}
-
-_desired_api_key() {
-    local key
-    key="$(_settings_get '.llm.api_key')"
-    [[ -n "$key" ]] || key="$(_env_get LLAMA_API_KEY "$DOCKER_ENV")"
-    printf '%s' "$key"
-}
-
-_new_api_key() {
-    local key=""
-    command -v openssl >/dev/null 2>&1 && key="$(openssl rand -hex 24 2>/dev/null || true)"
-    [[ -n "$key" ]] || key="$(head -c 24 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
-    printf '%s' "$key"
-}
-
-# Every local inference backend takes a bearer key: llama-server runs with
-# --api-key, and Strata requires one and refuses to start without it on a
-# non-loopback bind. An empty key is an unauthenticated model endpoint on the
-# LAN, so always make one. llm.api_key is the desired state; the docker/.env
-# and Strata config writes below turn it into applied state.
-_ensure_api_key() {
-    local key="$1"
-    [[ -z "$key" ]] || { printf '%s' "$key"; return 0; }
-    key="$(_new_api_key)"
-    if [[ -z "$key" ]]; then
-        warn "could not generate an inference API key. Set it with:"
-        warn "  openmono config set llm.api_key <key>"
-        printf '%s' ""
-        return 0
-    fi
-    _settings_update '.llm = (.llm // {}) | .llm.api_key = $k' --arg k "$key" || true
-    printf '%s' "$key"
-}
+_desired_port() { om_desired_port; }
+_desired_parallel() { om_desired_slots; }
+_desired_api_key() { om_canonical_api_key; }
 
 _desired_ctx() {
     local ctx
@@ -421,29 +313,14 @@ _check() {
         fi
     }
 
-    _check_env "$DOCKER_ENV" INFERENCE_PORT "$port"
-    _check_absent "$DOCKER_ENV" LLAMA_PORT
-    _check_absent "$DOCKER_ENV" STRATA_PORT
-    _check_env "$DOCKER_ENV" INFERENCE_PARALLEL "$parallel"
-    _check_absent "$DOCKER_ENV" LLAMA_PARALLEL
-    _check_absent "$DOCKER_ENV" STRATA_PARALLEL
-    _check_env "$DOCKER_ENV" LLAMA_API_KEY "$key"
-    if [[ -z "$key" ]]; then
-        echo "  drift: llm.api_key is empty, but the inference server needs a bearer key" >&2
+    # Key, port, and slots: the adapter is the only comparison. Its text
+    # never includes the API key. A non-zero return is drift, not a crash.
+    if ! om_drift_inference_knobs; then
         drift=1
     fi
     _check_env "$DOCKER_ENV" LLAMA_UPSTREAM "$upstream"
     _check_env "$DOCKER_ENV" CTX_SIZE "$ctx"
     _check_env "$DOCKER_ENV" OPENMONO_VISION_ENABLED "$vision_env"
-
-    case "$backend" in
-        strata)
-            _check_env "$STRATA_ENV" INFERENCE_PORT "$port"
-            _check_absent "$STRATA_ENV" STRATA_PORT
-            _check_env "$STRATA_ENV" INFERENCE_PARALLEL "$parallel"
-            _check_absent "$STRATA_ENV" STRATA_PARALLEL
-            ;;
-    esac
 
     # The local endpoint is part of the applied state for single-box installs.
     local cur_ep
@@ -481,32 +358,24 @@ _apply() {
     mkdir -p "$STATE_DIR"
     [[ -f "$SETTINGS_FILE" ]] || echo '{}' > "$SETTINGS_FILE"
 
-    # Every backend serves a bearer-protected API; make a key if the install never did.
-    local wanted_key="$key"
-    key="$(_ensure_api_key "$key")"
-    if [[ -n "$key" && -z "$wanted_key" ]]; then
-        info "generated an inference API key: llm.api_key"
+    # Key, port, and slots: one adapter. It writes llm.api_key and
+    # inference.api_key to the same value and materializes docker/.env.
+    OM_API_KEY_GENERATED=0
+    om_apply_inference_knobs || { err "could not apply inference key, port, and slots"; return 1; }
+    if [[ "${OM_API_KEY_GENERATED:-0}" == "1" ]]; then
+        info "generated an inference API key"
     fi
+    port="$(om_desired_port)"
+    parallel="$(om_desired_slots)"
+    key="$(om_canonical_api_key)"
+    ep="$(_desired_endpoint "$port")"
+    upstream="$(_caddy_upstream "$port")"
 
-    # Pin the resolved defaults into settings.json so it is the single source.
-    _settings_update '.inference = (.inference // {}) | .inference.port = $p | .inference.parallel_slots = $n' \
-        --argjson p "$port" --argjson n "$parallel" || true
     if [[ -n "$ep" ]]; then
         _settings_update '.llm = (.llm // {}) | .llm.endpoint = $e' --arg e "$ep" || true
     fi
 
-    _env_set INFERENCE_PORT "$port" "$DOCKER_ENV"
-    # Migration cleanup: these were separate backend ports before the
-    # unification; INFERENCE_PORT is now the only applied key.
-    _env_unset LLAMA_PORT "$DOCKER_ENV"
-    _env_unset STRATA_PORT "$DOCKER_ENV"
-    _env_set INFERENCE_PARALLEL "$parallel" "$DOCKER_ENV"
-    _env_unset LLAMA_PARALLEL "$DOCKER_ENV"
-    _env_unset STRATA_PARALLEL "$DOCKER_ENV"
     _env_set LLAMA_UPSTREAM "$upstream" "$DOCKER_ENV"
-    if [[ -n "$key" ]]; then
-        _env_set LLAMA_API_KEY "$key" "$DOCKER_ENV"
-    fi
     if [[ -n "$ctx" ]]; then
         _env_set CTX_SIZE "$ctx" "$DOCKER_ENV"
     fi
@@ -521,10 +390,6 @@ _apply() {
 
     if [[ "$backend" == "strata" ]]; then
         if [[ -f "$STRATA_ENV" ]]; then
-            _env_set INFERENCE_PORT "$port" "$STRATA_ENV"
-            _env_unset STRATA_PORT "$STRATA_ENV"
-            _env_set INFERENCE_PARALLEL "$parallel" "$STRATA_ENV"
-            _env_unset STRATA_PARALLEL "$STRATA_ENV"
             if [[ -n "$ctx" ]]; then
                 _env_set STRATA_CONTEXT "$ctx" "$STRATA_ENV"
             fi

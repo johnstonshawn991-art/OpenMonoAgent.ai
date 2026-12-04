@@ -14,6 +14,10 @@ FRP_VERSION="${FRP_VERSION:-0.61.0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 ENV_FILE="$REPO_DIR/docker/.env"
+export OPENMONO_DOCKER_ENV="$ENV_FILE"
+export OPENMONO_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+# shellcheck source=lib/inference-settings.sh
+source "$SCRIPT_DIR/lib/inference-settings.sh"
 RELAY_CACHE="$HOME/.openmono/relay.json"
 API_BASE="https://app.openmonoagent.ai"
 RELAY_PUBLIC_HOST="relay.openmonoagent.ai"
@@ -115,15 +119,14 @@ if [[ -f "$RELAY_CACHE" ]]; then
         FRPS_PORT="$(jq -r    '.frpsPort'     "$RELAY_CACHE")"
     fi
     
-    if [[ -f "$ENV_FILE" ]]; then
-        LLAMA_API_KEY="$(grep '^LLAMA_API_KEY=' "$ENV_FILE" | cut -d= -f2- | tr -d '[:space:]' || true)"
-    fi
-
+    LLAMA_API_KEY="$(om_canonical_api_key)"
     if [[ -z "$LLAMA_API_KEY" ]]; then
-        err "No LLAMA_API_KEY found in $ENV_FILE"
+        err "No inference API key in settings or $ENV_FILE"
         err "Run 'openmono tunnel setup'"
         exit 1
     fi
+    om_persist_api_key "$LLAMA_API_KEY"
+    om_materialize_api_key "$LLAMA_API_KEY"
 
     cat <<EOF
 
@@ -259,15 +262,19 @@ fi
 
 # ── Reuse existing API key, or generate one if absent ────────────────
 
-if [[ -f "$ENV_FILE" ]]; then
-    LLAMA_API_KEY="$(grep '^LLAMA_API_KEY=' "$ENV_FILE" | cut -d= -f2- | tr -d '[:space:]' || true)"
-fi
+LLAMA_API_KEY="$(om_canonical_api_key)"
 if [[ -z "$LLAMA_API_KEY" ]]; then
-    LLAMA_API_KEY="$(openssl rand -hex 24)"
-    info "Generated new LLAMA_API_KEY"
+    LLAMA_API_KEY="$(om_generate_api_key)"
+    if [[ -z "$LLAMA_API_KEY" ]]; then
+        err "could not generate an inference API key"
+        exit 1
+    fi
+    info "Generated new inference API key"
 else
-    info "Reusing existing LLAMA_API_KEY from $ENV_FILE"
+    info "Reusing existing inference API key"
 fi
+om_persist_api_key "$LLAMA_API_KEY"
+om_materialize_api_key "$LLAMA_API_KEY"
 
 # ── Detect architecture ──────────────────────────────────────────────
 
@@ -361,16 +368,8 @@ else
     ok "Wrote $FRP_CONFIG_DIR/frpc.toml"
 fi
 
-# ── Store LLAMA_API_KEY in docker-compose .env ───────────────────────
-
-mkdir -p "$(dirname "$ENV_FILE")"
-touch "$ENV_FILE"
-
-grep -v '^LLAMA_API_KEY=' "$ENV_FILE" > "$ENV_FILE.tmp" || true
-echo "LLAMA_API_KEY=$LLAMA_API_KEY" >> "$ENV_FILE.tmp"
-mv "$ENV_FILE.tmp" "$ENV_FILE"
-chmod 0600 "$ENV_FILE"
-ok "Wrote LLAMA_API_KEY to $ENV_FILE"
+# The key was persisted and materialized through inference-settings above.
+ok "Inference API key stored (settings.json + $ENV_FILE)"
 
 # ── Start frpc service ──────────────────────────────────────────────
 
