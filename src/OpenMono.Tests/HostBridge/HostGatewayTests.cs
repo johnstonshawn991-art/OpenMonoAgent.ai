@@ -633,6 +633,63 @@ public class HostGatewayTests : IAsyncLifetime
         gw.BuildStandingOrders().Should().BeNull();
     }
 
+    [Fact]
+    public async Task Heal_LivePairing_StaysPaired()
+    {
+        var gw = NewGateway("heal-live");
+        (await gw.PairAsync()).Should().BeNull();
+        (await gw.HealAsync()).Should().BeTrue();
+        gw.IsPaired.Should().BeTrue();
+        var answer = await gw.RunAsync(
+            new HostExecRequest("echo heal-live", null, false, false),
+            (_, _, _) => Task.FromResult(HostConsentDecision.AllowOnce),
+            CancellationToken.None);
+        answer.Ok.Should().BeTrue();
+        answer.Answer.Should().Contain("heal-live");
+    }
+
+    [Fact]
+    public async Task Heal_AfterDaemonRestart_ReturnsFalse()
+    {
+        var port = GetFreePort();
+        var gw = new HostGateway($"http://127.0.0.1:{port}", "heal-restart", _workDir, Secret);
+        await using (var daemon = new HostDaemon(
+            new BridgeConfig { PairSecret = Secret, HostExec = new HostExecPolicy { Default = "allow" } },
+            new HostIdentity("", SudoPolicy.Ask, null), _workDir, port))
+        {
+            daemon.Start();
+            (await gw.PairAsync()).Should().BeNull();
+        }
+
+        await using var restarted = new HostDaemon(
+            new BridgeConfig { PairSecret = Secret, HostExec = new HostExecPolicy { Default = "allow" } },
+            new HostIdentity("", SudoPolicy.Ask, null), _workDir, port);
+        restarted.Start();
+        (await gw.IsPairingLiveAsync()).Should().BeFalse();
+        (await gw.HealAsync()).Should().BeFalse("a fresh daemon has no auto-approve memory for this session");
+    }
+
+    [Fact]
+    public async Task Pair_WithInviteOnly_Runs()
+    {
+        using var client = new HostDaemonClient($"http://127.0.0.1:{_daemon.Port}");
+        var issued = await client.CreateInviteAsync(Secret, "launcher", CancellationToken.None);
+        issued.Ok.Should().BeTrue();
+        issued.Invite.Should().NotBeNullOrWhiteSpace();
+
+        // No pair secret on the gateway: the invite from --issue-invite is enough.
+        var gw = new HostGateway($"http://127.0.0.1:{_daemon.Port}", "pair-invite", _workDir, pairSecret: null, invite: issued.Invite);
+        (await gw.PairAsync()).Should().BeNull();
+        gw.IsPaired.Should().BeTrue();
+        var answer = await gw.RunAsync(
+            new HostExecRequest("echo via-invite", null, false, false),
+            (_, _, _) => Task.FromResult(HostConsentDecision.AllowOnce),
+            CancellationToken.None);
+        answer.Ok.Should().BeTrue();
+        answer.Answer.Should().Contain("via-invite");
+        gw.Dispose();
+    }
+
     // ── Daemon restart = stale pairing (the /host on deadlock) ───────
 
     [Fact]

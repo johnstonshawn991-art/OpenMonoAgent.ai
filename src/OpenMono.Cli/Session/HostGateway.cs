@@ -299,15 +299,13 @@ public sealed class HostGateway : IDisposable
                     $"Host execution denied by user: {request.Command}");
         }
 
-        var token = _token;
-        var resp = await _client.ExecAsync(new ExecRequest(token!, _sessionId, request), ct);
+        var resp = await _client.ExecAsync(new ExecRequest(_token!, _sessionId, request), ct);
 
         // Stale pairing self-heal: the refused exec never ran, so retrying
-        // after a silent re-pair is safe. One flight at a time so parallel
-        // execs cannot race token rotations against each other.
+        // after Heal is safe. Heal is the only repair path.
         if (resp.Denied && resp.Error == "unpaired_or_bad_token")
         {
-            resp = await RepairAndRetryAsync(token!, request, ct);
+            resp = await RepairAndRetryAsync(request, ct);
         }
 
         if (resp.Denied && resp.Error is not null)
@@ -341,36 +339,86 @@ public sealed class HostGateway : IDisposable
     }
 
     /// <summary>
-    /// Silent re-pair + one retry after the daemon refused a stale token.
-    /// Credential-free auto_only lane: the daemon only re-approves a session
-    /// this run already paired (pair_auto=this_session), and fails fast —
-    /// never an operator prompt — otherwise. An idle expiry is therefore
-    /// self-healed invisibly; an operator revoke or a hard-cap expiry is
-    /// not (the daemon cleared its auto-approve memory for those), so the
-    /// exec comes back with the original fail-closed answer.
-    /// Safe to retry because a refused exec never ran.
+    /// Bring this pairing back if the daemon still considers the session
+    /// eligible for a silent re-pair. A live token is left alone. Consent
+    /// grants are kept: allow-all and deny-all are user decisions, not token
+    /// decisions. Returns false when the daemon will not auto-approve (never
+    /// paired, operator revoke, hard cap, or pair_auto=strict). Callers that
+    /// execute or toggle host mode use <see cref="PairAsync(SessionState, CancellationToken)"/>
+    /// and <see cref="RunAsync"/>; they do not call Heal themselves.
     /// </summary>
-    private async Task<ExecResponse> RepairAndRetryAsync(string deadToken, HostExecRequest request, CancellationToken ct)
+    public async Task<bool> HealAsync(CancellationToken ct = default)
     {
+        if (_token is not null && await IsPairingLiveAsync(ct))
+            return true;
         await _repairGate.WaitAsync(ct);
         try
         {
-            // Another exec may already have repaired this pairing while we
-            // queued — only re-pair if our token is still the current one.
-            if (_token == deadToken)
-            {
-                var repaired = await TryAutoRepairAsync(ct);
-                if (!repaired)
-                    return new ExecResponse(false, Denied: true, Error: "unpaired_or_bad_token");
-            }
-            if (_token is null)
-                return new ExecResponse(false, Denied: true, Error: "unpaired_or_bad_token");
-            return await _client.ExecAsync(new ExecRequest(_token, _sessionId, request), ct);
+            if (_token is not null && await IsPairingLiveAsync(ct))
+                return true;
+            return await TryAutoRepairAsync(ct);
         }
         finally
         {
             _repairGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Pair this session, healing a gateway that is already registered when
+    /// the daemon still accepts it. This is the only pairing entry for
+    /// /host on and the ACP host toggle.
+    /// </summary>
+    public static async Task<(HostGateway? Gateway, string? Error)> PairAsync(
+        SessionState session, CancellationToken ct = default)
+    {
+        var existing = HostGatewayRegistry.Get(session.Id);
+        if (existing is not null)
+        {
+            if (await existing.HealAsync(ct))
+                return (existing, null);
+            HostGatewayRegistry.Unregister(session.Id);
+            existing.Dispose();
+        }
+
+        var secret = HostGatewayBootstrap.ResolveSecret();
+        var invite = HostGatewayBootstrap.ResolveInvite();
+        if (string.IsNullOrWhiteSpace(secret) && string.IsNullOrWhiteSpace(invite))
+        {
+            Utils.Log.Info(
+                $"[HOSTGATEWAY] pair request (no credential) for session {session.Id}. " +
+                $"Operator must run: openmono host approve {session.Id}");
+        }
+
+        var gateway = new HostGateway(
+            HostGatewayBootstrap.ResolveBaseUrl(),
+            session.Id,
+            HostGatewayBootstrap.ResolveWorkDir(),
+            secret,
+            invite);
+        var error = await gateway.PairAsync(ct: ct);
+        if (error is not null)
+        {
+            gateway.Dispose();
+            return (null, error);
+        }
+
+        HostGatewayRegistry.Register(session.Id, gateway);
+        Utils.Log.Info(
+            $"[HOSTGATEWAY] paired session {session.Id} at {gateway.BaseUrl} run_as={gateway.RunAs} sudo={gateway.Sudo}");
+        return (gateway, null);
+    }
+
+    /// <summary>
+    /// One retry after the daemon refused a stale token. Heal is credential-free
+    /// (auto_only). Safe because a refused exec never ran.
+    /// </summary>
+    private async Task<ExecResponse> RepairAndRetryAsync(HostExecRequest request, CancellationToken ct)
+    {
+        var healed = await HealAsync(ct);
+        if (!healed || _token is null)
+            return new ExecResponse(false, Denied: true, Error: "unpaired_or_bad_token");
+        return await _client.ExecAsync(new ExecRequest(_token, _sessionId, request), ct);
     }
 
     /// <summary>The daemon-side auto lane for stale-token repair (no secret,

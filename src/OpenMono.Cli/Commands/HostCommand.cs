@@ -42,32 +42,15 @@ public sealed class HostCommand : ICommand
                 break;
 
             case "on":
-                if (gateway is { IsPaired: true } && await gateway.IsPairingLiveAsync(ct))
-                {
-                    context.Renderer.WriteInfo($"HOST:ON already — paired to {gateway.BaseUrl}.");
-                    break;
-                }
-                if (gateway is { IsPaired: true })
-                {
-                    // Stale token (daemon restarted or revoked us): the daemon
-                    // would reject every exec with it, so drop it locally and
-                    // re-pair instead of no-opping on the dead state.
-                    context.Renderer.WriteInfo("Existing pairing is stale (daemon restarted?) — re-pairing ...");
-                    HostGatewayRegistry.Unregister(context.Session.Id);
-                    gateway.Dispose();
-                }
                 context.Renderer.WriteInfo($"Pairing with host daemon at {HostGatewayBootstrap.ResolveBaseUrl()} ...");
                 if (!HostGatewayBootstrap.HasCredential())
                 {
-                    // Request mode: pairing now waits for a host-side
-                    // approval, so hand the operator the exact command
-                    // before the wait starts instead of failing silently.
                     context.Renderer.WriteInfo(
                         $"This sandbox has no pairing credential, so the daemon will treat this as a " +
-                        $"pair *request*. On the host machine run: openmono host approve {context.Session.Id} " +
+                        $"pair request. On the host machine run: openmono host approve {context.Session.Id} " +
                         "(or: openmono host requests to see pending ones).");
                 }
-                var (paired, error) = await HostGatewayBootstrap.TryPairAsync(context.Session, ct);
+                var (paired, error) = await HostGateway.PairAsync(context.Session, ct);
                 if (paired is null)
                 {
                     context.Renderer.WriteError("Could not pair: " + (error ?? "unknown error"));

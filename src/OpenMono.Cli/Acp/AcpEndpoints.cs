@@ -165,23 +165,11 @@ public static class AcpEndpoints
 
         if (action == "on")
         {
-            var gateway = HostGatewayRegistry.Get(session.Id);
-            if (gateway is { IsPaired: true } && !await gateway.IsPairingLiveAsync(ct))
-            {
-                // Stale token (daemon restarted): the local flag says ON but
-                // the daemon would reject every exec. Drop it and re-pair
-                // below instead of no-opping on the dead pairing.
-                HostGatewayRegistry.Unregister(session.Id);
-                gateway.Dispose();
-                gateway = null;
-            }
-            if (gateway is not { IsPaired: true })
-            {
-                var (paired, error) = await HostGatewayBootstrap.TryPairAsync(session.State, ct);
-                if (paired is null)
-                    return Results.Ok(new { ok = false, host_enabled = false, error = error ?? "pairing failed" });
-                gateway = paired;
-            }
+            // Pair only. Heal runs inside Pair when a registered gateway is stale.
+            var (paired, error) = await HostGateway.PairAsync(session.State, ct);
+            if (paired is null)
+                return Results.Ok(new { ok = false, host_enabled = false, error = error ?? "pairing failed" });
+            var gateway = paired;
 
             session.State.Meta.HostEnabled = true;
             InjectHostStandingOrders(session, gateway);

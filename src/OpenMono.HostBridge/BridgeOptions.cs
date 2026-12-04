@@ -52,6 +52,11 @@ public sealed class BridgeOptions
     /// <summary>Run as the bare-metal host daemon (sandbox sessions pair in). Sibling of operator mode.</summary>
     public bool Daemon { get; private set; }
 
+    /// <summary>Print one pairing invite to stdout and exit. Does not start a daemon.</summary>
+    public bool IssueInvite { get; private set; }
+
+    public int? InviteTtlSeconds { get; private set; }
+
     /// <summary>Loopback port for the daemon (default 7476).</summary>
     public int DaemonPort { get; private set; } = 7476;
 
@@ -98,6 +103,10 @@ public sealed class BridgeOptions
                 case "--classic": options.Classic = true; break;
                 case "--plan": options.Plan = true; break;
                 case "--daemon": options.Daemon = true; break;
+                case "--issue-invite": options.IssueInvite = true; break;
+                case "--invite-ttl" when int.TryParse(Next(), out var inviteTtl):
+                    options.InviteTtlSeconds = inviteTtl;
+                    break;
                 case "--daemon-bind":
                     options.Daemon = true;
                     if (Next() is { Length: > 0 } bind) options.DaemonBinds.Add(bind);
