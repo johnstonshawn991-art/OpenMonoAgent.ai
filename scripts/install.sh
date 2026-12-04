@@ -250,18 +250,11 @@ fi
 # otherwise default to 7474. LLAMA_PORT/STRATA_PORT are read only from legacy
 # installs; nothing below writes or exports them again.
 if [ "$OPENMONO_ROLE" != "agent" ]; then
-    _INFERENCE_PORT="${OPENMONO_PORT:-${INFERENCE_PORT:-${LLAMA_PORT:-${STRATA_PORT:-}}}}"
-    if [ -z "$_INFERENCE_PORT" ] && command -v jq &>/dev/null \
-        && [ -f "$HOME/.openmono/settings.json" ]; then
-        _INFERENCE_PORT="$(jq -r '.inference.port // empty' "$HOME/.openmono/settings.json" 2>/dev/null || true)"
-    fi
-    if [ -z "$_INFERENCE_PORT" ] && [ -f "$HOME/.openmono/strata.env" ]; then
-        _INFERENCE_PORT="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${INFERENCE_PORT:-${STRATA_PORT:-}}"' _ "$HOME/.openmono/strata.env")"
-    fi
-    [ "$_INFERENCE_PORT" = "8080" ] && _INFERENCE_PORT=7474
-    _INFERENCE_PORT="${_INFERENCE_PORT:-7474}"
-    export INFERENCE_PORT="$_INFERENCE_PORT"
-    om_persist_inference_port "$_INFERENCE_PORT"
+    export OPENMONO_SETTINGS_FILE="${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
+    export OPENMONO_STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
+    om_resolve_inference_port >/dev/null
+    export INFERENCE_PORT="$OM_PORT_DESIRED"
+    om_persist_inference_port "$INFERENCE_PORT"
 fi
 
 # Step counts vary by role. We keep numbering stable per-role rather than

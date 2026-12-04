@@ -27,29 +27,13 @@ RELAY_PUBLIC_HOST="relay.openmonoagent.ai"
 # If the Caddy web gateway is installed, tunnel it instead of the inference
 # backend directly — the single remote port then reaches inference + search +
 # scrape via path routing.
-GATEWAY_PORT="$(grep '^GATEWAY_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-GATEWAY_PORT="${GATEWAY_PORT:-47480}"
-# Backend-aware direct port: Strata serves host-native :7474/v1 (Linux
-# default, see docs/STRATA.md); the legacy llama.cpp path also serves :7474.
-# settings.json inference.port is desired state and wins when present.
 INFERENCE_BACKEND="$(grep '^INFERENCE_BACKEND=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-SETTINGS="$HOME/.openmono/settings.json"
-SETTINGS_PORT=""
-if command -v jq &>/dev/null && [[ -f "$SETTINGS" ]]; then
-    SETTINGS_PORT="$(jq -r '.inference.port // empty' "$SETTINGS" 2>/dev/null || true)"
-fi
-INFERENCE_PORT="$(grep '^INFERENCE_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(grep '^STRATA_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(grep '^LLAMA_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-INFERENCE_PORT="${SETTINGS_PORT:-${INFERENCE_PORT:-7474}}"
-DIRECT_PORT="$INFERENCE_PORT"
-# Tunnel the gateway (which fronts the inference backend + any web services)
-# whenever it's installed; otherwise fall back to tunneling the backend directly.
-if grep -q '^GATEWAY_ENABLED=true' "$ENV_FILE" 2>/dev/null || grep -qE '^WEB_(SEARCH|SCRAPE)_ENABLED=true' "$ENV_FILE" 2>/dev/null; then
-    TUNNEL_LOCAL_PORT="$GATEWAY_PORT"
-else
-    TUNNEL_LOCAL_PORT="$DIRECT_PORT"
-fi
+# desired / applied / tunnel_target: scripts/lib/inference-port.sh
+om_resolve_inference_port >/dev/null
+INFERENCE_PORT="$OM_PORT_DESIRED"
+DIRECT_PORT="$OM_PORT_DESIRED"
+TUNNEL_LOCAL_PORT="$OM_PORT_TUNNEL"
+GATEWAY_PORT="$OM_PORT_TUNNEL"
 # The agent box probes the gateway's /services registry (same relay URL as
 # llm.endpoint) and routes WebSearch/WebFetch through whatever this box exposes,
 # so the agent-box instructions only ever need llm.endpoint + llm.api_key.

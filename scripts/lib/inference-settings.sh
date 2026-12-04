@@ -26,6 +26,11 @@
 
 # jq is required to write settings.json. Fall back to echo-only (best effort):
 # apply_settings.sh pins the defaults into settings.json on first start anyway.
+if ! declare -F om_resolve_inference_port >/dev/null 2>&1; then
+    # shellcheck source=inference-port.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/inference-port.sh"
+fi
+
 _om_settings_file() {
     printf '%s' "${OPENMONO_SETTINGS_FILE:-$HOME/.openmono/settings.json}"
 }
@@ -297,27 +302,8 @@ om_inference_backend() {
 }
 
 om_applied_port() {
-    local p="" envf strata
-    envf="$(_om_docker_env)"
-    strata="$(_om_strata_env)"
-    p="$(_om_env_get INFERENCE_PORT "$envf")"
-    if [[ -z "$p" ]]; then
-        case "$(om_inference_backend)" in
-            strata)
-                p="$(_om_env_get INFERENCE_PORT "$strata")"
-                [[ -n "$p" ]] || p="$(_om_env_get STRATA_PORT "$strata")"
-                [[ -n "$p" ]] || p="$(_om_env_get STRATA_PORT "$envf")"
-                ;;
-            native-metal)
-                p="$(_om_settings_raw '.inference.port')"
-                [[ -n "$p" ]] || p="$(_om_env_get LLAMA_PORT "$envf")"
-                ;;
-            *)
-                p="$(_om_env_get LLAMA_PORT "$envf")"
-                ;;
-        esac
-    fi
-    printf '%s' "${p:-7474}"
+    om_resolve_inference_port >/dev/null
+    printf '%s' "$OM_PORT_APPLIED"
 }
 
 om_applied_slots() {
@@ -343,17 +329,8 @@ om_applied_slots() {
 }
 
 om_desired_port() {
-    local p
-    p="$(_om_settings_raw '.inference.port')"
-    if [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )); then
-        printf '%s' "$p"
-        return 0
-    fi
-    p="$(om_applied_port)"
-    if [[ "$p" == "8080" ]]; then
-        p="7474"
-    fi
-    printf '%s' "${p:-7474}"
+    om_resolve_inference_port >/dev/null
+    printf '%s' "$OM_PORT_DESIRED"
 }
 
 om_desired_slots() {
@@ -370,14 +347,8 @@ om_desired_slots() {
 # Port/slots currently written for the process. INFERENCE_* wins when present;
 # otherwise the legacy applied value (including the 7474 / 1 default).
 om_env_port() {
-    local p envf
-    envf="$(_om_docker_env)"
-    p="$(_om_env_get INFERENCE_PORT "$envf")"
-    if [[ -n "$p" ]]; then
-        printf '%s' "$p"
-        return 0
-    fi
-    om_applied_port
+    om_resolve_inference_port >/dev/null
+    printf '%s' "$OM_PORT_APPLIED"
 }
 
 om_env_slots() {
