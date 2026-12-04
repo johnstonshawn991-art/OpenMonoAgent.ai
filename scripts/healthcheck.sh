@@ -14,15 +14,14 @@ echo "========================"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$SCRIPT_DIR/../docker/.env"
 SETTINGS="$HOME/.openmono/settings.json"
-SETTINGS_PORT=""
-if command -v jq &>/dev/null && [[ -f "$SETTINGS" ]]; then
-    SETTINGS_PORT="$(jq -r '.inference.port // empty' "$SETTINGS" 2>/dev/null || true)"
-fi
+export OPENMONO_SETTINGS_FILE="$SETTINGS"
+export OPENMONO_DOCKER_ENV="$ENV_FILE"
+export OPENMONO_STATE_DIR="${OPENMONO_STATE_DIR:-$HOME/.openmono}"
+# shellcheck source=lib/inference-port.sh
+source "$SCRIPT_DIR/lib/inference-port.sh"
+om_resolve_inference_port >/dev/null
+PORT="$OM_PORT_DESIRED"
 BACKEND="$(grep '^INFERENCE_BACKEND=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-PORT="$(grep '^INFERENCE_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-[[ -n "$PORT" ]] || PORT="$(grep '^STRATA_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-[[ -n "$PORT" ]] || PORT="$(grep '^LLAMA_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
-PORT="${SETTINGS_PORT:-${PORT:-7474}}"
 if [[ "$BACKEND" == "strata" ]] || [[ -z "$BACKEND" && -f "$HOME/.openmono/strata.env" ]]; then
     BACKEND="strata"
     LABEL="strata"

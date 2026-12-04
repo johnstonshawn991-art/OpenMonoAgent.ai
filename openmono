@@ -22,7 +22,9 @@ while [[ -L "$OPENMONO_SCRIPT" ]]; do
 done
 REPO_DIR="$(cd "$(dirname "$OPENMONO_SCRIPT")" && pwd)"
 DOCKER_DIR="$REPO_DIR/docker"
-INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+# Do not default to 7474 yet. An early default hides LLAMA_PORT and STRATA_PORT
+# in docker/.env. om_resolve_inference_port assigns the applied port below.
+INFERENCE_PORT="${INFERENCE_PORT:-}"
 OPENMONO_VERSION="$(cat "$REPO_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "unknown")"
 
 # The prereqs installer keeps the patched .NET under ~/.dotnet and wires it
@@ -132,12 +134,10 @@ _env_get() {
     return 0
 }
 
-# Resolve the applied bind port once docker/.env helpers exist. INFERENCE_PORT is
-# the single applied key; LLAMA_PORT/STRATA_PORT are only read from old installs.
-INFERENCE_PORT="${INFERENCE_PORT:-$(_env_get INFERENCE_PORT)}"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get LLAMA_PORT)"
-[[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get STRATA_PORT)"
-INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+# Applied bind port. settings.inference.port, INFERENCE_PORT, LLAMA_PORT,
+# STRATA_PORT, and the 7474 default are resolved in scripts/lib/inference-port.sh.
+om_resolve_inference_port >/dev/null
+INFERENCE_PORT="$OM_PORT_APPLIED"
 
 # curl the local inference server with the shared bearer key. llama.cpp serves
 # /health and /v1/health without one, but /props and /v1/models are gated, and
@@ -183,10 +183,8 @@ APPLY_SETTINGS="$REPO_DIR/scripts/apply_settings.sh"
 _settings_file() { printf '%s' "$HOME/.openmono/settings.json"; }
 
 _refresh_inference_env() {
-    INFERENCE_PORT="$(_env_get INFERENCE_PORT)"
-    [[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get LLAMA_PORT)"
-    [[ -n "$INFERENCE_PORT" ]] || INFERENCE_PORT="$(_env_get STRATA_PORT)"
-    INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+    om_resolve_inference_port >/dev/null
+    INFERENCE_PORT="$OM_PORT_APPLIED"
 }
 
 _apply_inference_settings() {
@@ -204,11 +202,8 @@ _inference_settings_drift() {
 
 # The port currently written to the applied state (old value, before apply).
 _applied_inference_port() {
-    local p
-    p="$(_env_get INFERENCE_PORT)"
-    [[ -n "$p" ]] || p="$(_env_get LLAMA_PORT)"
-    [[ -n "$p" ]] || p="$(_env_get STRATA_PORT)"
-    printf '%s' "${p:-7474}"
+    om_resolve_inference_port >/dev/null
+    printf '%s' "$OM_PORT_APPLIED"
 }
 
 # Whether this box runs inference locally (vs agent-only pointing at a relay).
@@ -261,18 +256,10 @@ _inference_backend() {
     fi
 }
 
-# Port resolution: settings.json wins, then applied env, then 7474.
+# Port resolution lives in scripts/lib/inference-port.sh.
 _inference_port() {
-    local p=""
-    if command -v jq &>/dev/null && [[ -f "$(_settings_file)" ]]; then
-        p="$(jq -r '.inference.port // empty' "$(_settings_file)" 2>/dev/null || true)"
-    fi
-    if [[ ! "$p" =~ ^[0-9]+$ ]]; then
-        p="$(_env_get INFERENCE_PORT)"
-        [[ -n "$p" ]] || p="$(_env_get LLAMA_PORT)"
-        [[ -n "$p" ]] || p="$(_env_get STRATA_PORT)"
-    fi
-    printf '%s' "${p:-7474}"
+    om_resolve_inference_port >/dev/null
+    printf '%s' "$OM_PORT_DESIRED"
 }
 
 # Kept as a named alias for call sites that talk to Strata; there is one port.
@@ -742,7 +729,8 @@ cmd_setup() {
     fi
 
     INSTALL_DIR="${INSTALL_DIR:-$HOME/openmono.ai}"
-    INFERENCE_PORT="${INFERENCE_PORT:-${LLAMA_PORT:-${STRATA_PORT:-7474}}}"
+    om_resolve_inference_port >/dev/null
+    INFERENCE_PORT="$OM_PORT_DESIRED"
     local settings_dir="$HOME/.openmono"
     local settings_file="$settings_dir/settings.json"
     mkdir -p "$settings_dir"

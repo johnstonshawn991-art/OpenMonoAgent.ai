@@ -544,12 +544,9 @@ if [ "$OPENMONO_ROLE" != "agent" ]; then
     [ ! -f "$SETTINGS_FILE" ] && echo '{}' > "$SETTINGS_FILE"
 
     # Preserve an existing port when re-running setup; default 7474.
-    INFERENCE_PORT="${INFERENCE_PORT:-${LLAMA_PORT:-}}"
-    if [ -z "${INFERENCE_PORT:-}" ] && command -v jq &>/dev/null; then
-        INFERENCE_PORT="$(jq -r '.inference.port // empty' "$SETTINGS_FILE" 2>/dev/null || true)"
-    fi
-    [ "${INFERENCE_PORT:-}" = "8080" ] && INFERENCE_PORT=7474
-    INFERENCE_PORT="${INFERENCE_PORT:-7474}"
+    export OPENMONO_SETTINGS_FILE="$SETTINGS_FILE"
+    om_resolve_inference_port >/dev/null
+    INFERENCE_PORT="$OM_PORT_DESIRED"
     export INFERENCE_PORT
 
     # The inference-settings adapter is the only writer for the bearer key.
