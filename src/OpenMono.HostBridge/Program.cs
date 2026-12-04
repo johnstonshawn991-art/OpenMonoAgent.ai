@@ -18,6 +18,28 @@ if (BridgeConfig.WriteDefaultIfMissing(options.ConfigPath, Console.Error))
     config = BridgeConfig.Load(options.ConfigPath, Console.Error);
 BridgeConfig.MigrateStockAskToAllow(options.ConfigPath, config, Console.Error);
 
+// Issue one pairing invite and exit. The launcher (openmono) starts the
+// daemon; it does not speak the pair protocol. Stdout is the invite only.
+if (options.IssueInvite)
+{
+    if (string.IsNullOrWhiteSpace(config.PairSecret))
+    {
+        Console.Error.WriteLine("[bridge] no pair_secret. Start the daemon once so it can generate one.");
+        return 1;
+    }
+    using var inviteClient = new HostDaemonClient($"http://127.0.0.1:{options.DaemonPort}");
+    var invite = inviteClient.CreateInviteAsync(
+        config.PairSecret, "launcher", CancellationToken.None, options.InviteTtlSeconds)
+        .GetAwaiter().GetResult();
+    if (!invite.Ok || string.IsNullOrEmpty(invite.Invite))
+    {
+        Console.Error.WriteLine("[bridge] could not issue an invite. Is the host daemon running?");
+        return 1;
+    }
+    Console.WriteLine(invite.Invite);
+    return 0;
+}
+
 var interactive = !options.NonInteractive && !Console.IsInputRedirected;
 
 // ── Run-as identity (requirement 1): the username is ordinary config; the

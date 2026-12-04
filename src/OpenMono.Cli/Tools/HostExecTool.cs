@@ -47,6 +47,8 @@ public sealed class HostExecTool : ToolBase
 
     protected override async Task<ToolResult> ExecuteCoreAsync(JsonElement input, ToolContext context, CancellationToken ct)
     {
+        // Run only. Pairing is /host on or the ACP toggle (HostGateway.PairAsync).
+        // This tool does not heal or re-pair on its own.
         var gateway = HostGatewayRegistry.Get(context.Session.Id);
         if (gateway is null)
             return ToolResult.InvalidInput(

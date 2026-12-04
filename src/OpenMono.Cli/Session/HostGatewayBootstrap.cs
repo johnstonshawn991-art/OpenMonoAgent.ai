@@ -106,90 +106,31 @@ public static class HostGatewayBootstrap
     /// secret can be resolved. Returns the gateway or a human-readable reason.
     /// </summary>
     public static Task<(HostGateway? Gateway, string? Error)> TryPairAsync(SessionState session, CancellationToken ct = default) =>
-        PairCoreAsync(session, ct);
+        HostGateway.PairAsync(session, ct);
 
     private static async Task<HostGateway?> CreateCoreAsync(SessionState session, bool force, CancellationToken ct)
     {
-        var existing = HostGatewayRegistry.Get(session.Id);
-        if (existing is not null)
-            return existing;
-
         if (!force && !EnvEnabled)
             return null;
 
-        var secret = ResolveSecret();
-        var invite = ResolveInvite();
         // Auto-pair only when the launcher handed us a credential (invite or
         // secret). Without one we do not queue an approval prompt for a session
-        // that never asked — manual /host on is the request-mode entry point.
-        if (string.IsNullOrWhiteSpace(secret) && string.IsNullOrWhiteSpace(invite))
+        // that never asked. Manual /host on is the request-mode entry point,
+        // and it goes through the same HostGateway.PairAsync.
+        if (string.IsNullOrWhiteSpace(ResolveSecret()) && string.IsNullOrWhiteSpace(ResolveInvite()))
             return null;
 
         await Gate.WaitAsync(ct);
         try
         {
-            existing = HostGatewayRegistry.Get(session.Id);
-            if (existing is not null)
-                return existing;
-
-            var gateway = new HostGateway(ResolveBaseUrl(), session.Id, ResolveWorkDir(), secret, invite);
-            var error = await gateway.PairAsync(ct: ct);
-            if (error is not null)
-            {
+            var (gateway, error) = await HostGateway.PairAsync(session, ct);
+            if (gateway is null)
                 Utils.Log.Info($"[HOSTGATEWAY] pair failed for session {session.Id}: {error}");
-                gateway.Dispose();
-                return null;
-            }
-
-            HostGatewayRegistry.Register(session.Id, gateway);
-            Utils.Log.Info($"[HOSTGATEWAY] paired session {session.Id} at {gateway.BaseUrl} run_as={gateway.RunAs} sudo={gateway.Sudo}");
             return gateway;
         }
         finally
         {
             Gate.Release();
         }
-    }
-
-    private static async Task<(HostGateway? Gateway, string? Error)> PairCoreAsync(SessionState session, CancellationToken ct)
-    {
-        var existing = HostGatewayRegistry.Get(session.Id);
-        if (existing is { IsPaired: true } && await existing.IsPairingLiveAsync(ct))
-            return (existing, null);
-
-        if (existing is not null)
-        {
-            // Unpaired or stale (daemon restarted — tokens are in-memory):
-            // unregister so the fresh pairing below replaces the dead one,
-            // and dispose it so its heartbeat timer + HTTP client go with it.
-            HostGatewayRegistry.Unregister(session.Id);
-            existing.Dispose();
-        }
-
-        var secret = ResolveSecret();
-        var invite = ResolveInvite();
-        // Manual pairing may run with no credential at all: the daemon then
-        // treats it as a pair *request* the operator approves on the host
-        // (openmono host approve). This is the request-mode entry point.
-
-        var gateway = new HostGateway(ResolveBaseUrl(), session.Id, ResolveWorkDir(), secret, invite);
-        if (string.IsNullOrWhiteSpace(secret) && string.IsNullOrWhiteSpace(invite))
-        {
-            // Request mode: PairAsync now blocks up to the daemon's approval
-            // timeout. Say so up front, with the exact approve command, so
-            // the wait is never mistaken for a hang.
-            Utils.Log.Info($"[HOSTGATEWAY] pair request (no credential) for session {session.Id} — " +
-                $"operator must run: openmono host approve {session.Id}");
-        }
-        var error = await gateway.PairAsync(ct: ct);
-        if (error is not null)
-        {
-            gateway.Dispose();
-            return (null, error);
-        }
-
-        HostGatewayRegistry.Register(session.Id, gateway);
-        Utils.Log.Info($"[HOSTGATEWAY] paired (manual) session {session.Id} at {gateway.BaseUrl} run_as={gateway.RunAs} sudo={gateway.Sudo}");
-        return (gateway, null);
     }
 }

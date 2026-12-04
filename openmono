@@ -1342,6 +1342,24 @@ _host_daemon_pair_secret() {
     fi
 }
 
+# Ask the host-bridge binary for one invite. This script does not POST
+# /admin/invite and does not print the pair secret. Stdout is the invite.
+_host_issue_invite() {
+    local ttl="${1:-}" spec kind target
+    spec="$(_host_daemon_bin)" || return 1
+    kind="${spec%%$'\t'*}"
+    target="${spec#*$'\t'}"
+    local args=(--issue-invite --daemon-port "$HOST_DAEMON_PORT")
+    if [[ -n "$ttl" ]]; then
+        args+=(--invite-ttl "$ttl")
+    fi
+    if [[ "$kind" == "bin" ]]; then
+        "$target" "${args[@]}"
+    else
+        dotnet run --project "$target" -- "${args[@]}"
+    fi
+}
+
 _host_daemon_stop_owned() {
     # Only stop daemons this invocation started (pidfile), never a pre-existing
     # daemon the user started deliberately with `openmono host daemon`.
@@ -1436,18 +1454,13 @@ cmd_host() {
             fi
             ;;
         invite)
-            # Mint a pairing invite for a manual sandbox launch (TTL-bounded):
-            #   export OPENMONO_HOST_INVITE=$(openmono host invite)
+            # The binary issues the invite. This command only prints it.
             if ! _host_daemon_alive; then err "no daemon running on port $HOST_DAEMON_PORT"; return 1; fi
-            local secret inv
-            secret="$(_host_daemon_pair_secret)"
-            [[ -z "$secret" ]] && { err "no pair_secret in ~/.openmono/host-bridge.json"; return 1; }
-            inv="$(curl -sf --max-time 3 -X POST -d '' -H "X-Pair-Secret: $secret" \
-                "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
-                | jq -r '.invite // empty' 2>/dev/null)"
-            if [[ -z "$inv" ]]; then err "daemon did not issue an invite (old daemon version?)"; return 1; fi
+            local inv
+            inv="$(_host_issue_invite)" || { err "daemon did not issue an invite"; return 1; }
+            if [[ -z "$inv" ]]; then err "daemon did not issue an invite"; return 1; fi
             printf '%s\n' "$inv"
-            info "TTL-bounded invite (every session in the run may pair with it) — launch with: OPENMONO_HOST_INVITE=<above> docker compose run ..."
+            info "TTL-bounded invite (every session in the run may pair with it). Launch with OPENMONO_HOST_INVITE set to the value above."
             ;;
         approve|deny)
             local sid="${2:-}"
@@ -1596,32 +1609,25 @@ cmd_agent_host() {
         trap '_host_daemon_stop_owned' EXIT INT TERM
     fi
 
-    local secret invite
-    secret="$(_host_daemon_pair_secret)"
-    if [[ -z "$secret" ]]; then
-        err "No pair_secret in ~/.openmono/host-bridge.json — the daemon failed to generate one."
-        err "Check $HOST_DAEMON_LOG"
-        exit 1
-    fi
-    # Preferred path: a TTL-bounded invite (every session in the run may pair
-    # with it). If the daemon is
-    # too old to have /admin/invite, fall back to the shared secret.
-    invite="$(curl -sf --max-time 3 -X POST -d '' \
-        -H "X-Pair-Secret: $secret" \
-        "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
-        | jq -r '.invite // empty' 2>/dev/null)"
+    # Bash started the daemon. The host-bridge binary issues the invite.
+    # The pair secret stays on the host; the sandbox receives the invite only.
     export OPENMONO_HOST_MODE=1
     export OPENMONO_HOST_DAEMON_URL="$(_host_daemon_container_url)"
     # The sandbox needs the HOST's OS, not the container's: the daemon-URL
     # rewrite (host.docker.internal -> bridge IPv4) is a Linux-host behavior,
     # and macOS routing (Docker Desktop vpnkit vs Colima vmnet) differs.
     export OPENMONO_HOST_OS="$(uname -s)"
-    if [[ -n "$invite" ]]; then
-        export OPENMONO_HOST_INVITE="$invite"
-    else
-        export OPENMONO_HOST_PAIR_SECRET="$secret"
-    fi
     export OPENMONO_HOST_WORKSPACE="$(pwd)"
+    local invite
+    invite="$(_host_issue_invite)" || {
+        err "Could not issue a pairing invite. Check $HOST_DAEMON_LOG"
+        exit 1
+    }
+    if [[ -z "$invite" ]]; then
+        err "Could not issue a pairing invite. Check $HOST_DAEMON_LOG"
+        exit 1
+    fi
+    export OPENMONO_HOST_INVITE="$invite"
 
     cmd_agent_sandbox "$@"
     local rc=$?
@@ -1860,21 +1866,13 @@ cmd_agent_sandbox() {
         # Trade-off, by design: the invite sits in the container env until
         # used, so sandbox code could consume it; the daemon's deny-list,
         # sudo=ask and command audit still apply.
-        local _auto_secret _auto_invite
-        _auto_secret="$(_host_daemon_pair_secret)"
-        if [[ -n "$_auto_secret" ]]; then
-            _auto_invite="$(curl -sf --max-time 3 -X POST \
-                -H "X-Pair-Secret: $_auto_secret" \
-                -H "content-type: application/json" \
-                -d '{"ttl_seconds":43200}' \
-                "http://127.0.0.1:${HOST_DAEMON_PORT}/admin/invite" 2>/dev/null \
-                | jq -r '.invite // empty' 2>/dev/null)"
-            if [[ -n "$_auto_invite" ]]; then
-                extra_env+=(
-                    -e "OPENMONO_HOST_INVITE=${_auto_invite}"
-                    -e "OPENMONO_HOST_DAEMON_URL=$(_host_daemon_container_url)"
-                    -e "OPENMONO_HOST_WORKSPACE=${OPENMONO_HOST_WORKSPACE:-$WORKSPACE}")
-            fi
+        local _auto_invite
+        _auto_invite="$(_host_issue_invite 43200 2>/dev/null || true)"
+        if [[ -n "$_auto_invite" ]]; then
+            extra_env+=(
+                -e "OPENMONO_HOST_INVITE=${_auto_invite}"
+                -e "OPENMONO_HOST_DAEMON_URL=$(_host_daemon_container_url)"
+                -e "OPENMONO_HOST_WORKSPACE=${OPENMONO_HOST_WORKSPACE:-$WORKSPACE}")
         fi
     fi
 
